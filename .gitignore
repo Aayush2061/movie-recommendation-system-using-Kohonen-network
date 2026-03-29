@@ -1,0 +1,35 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+
+# --- Virtual environments ---
+.venv/
+venv/
+ENV/
+env/
+
+# --- Tooling / IDE ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- Secrets / local config ---
+.env
+
+# Kaggle credentials
+.kaggle/
+
+# --- App / ML artifacts ---
+.artifacts/
+
+# --- Logs ---
+*.log
+
+# --- Data (VERY IMPORTANT) ---
+data/
+*.csv
