@@ -186,3 +186,35 @@ with tab_eval:
         "Distribution of similarity scores across all sampled recommendation queries. "
         "A right-skewed distribution means most recommendations are highly relevant."
     )
+
+    # ── Section 6: Grid Size Comparison ──────────────────────────────────────
+    st.subheader("6 · Grid Size Comparison")
+    st.write(
+        "Trains a fresh SOM for each grid configuration and measures Quantisation Error, "
+        "Topographic Error, Node Coverage, and Precision@10. A weighted Composite Score "
+        "is used to rank the configurations and identify the best grid size."
+    )
+    st.info(
+        "⚙️ This section trains multiple SOMs from scratch. "
+        "It may take several minutes on the first load."
+    )
+
+    with st.spinner("Training and evaluating grid configurations — please wait…"):
+        grid_df, best_grid_str, fig_grid = ev.evaluate_grid_configurations(
+            model,
+            grid_configs=[(10, 10), (15, 15), (20, 20), (25, 25), (30, 30),
+                          (20, 30), (30, 20)],
+            iterations=2000,
+            sample_n=300,
+            precision_sample=40,
+        )
+
+    st.dataframe(grid_df, use_container_width=True)
+    st.caption(
+        "**↓** = lower is better · **↑** = higher is better · "
+        "Composite Score = 30% QE + 20% TE + 20% Coverage + 30% Precision@10"
+    )
+
+    st.pyplot(fig_grid)
+
+    st.success(f"🏆 Best performing grid: {best_grid_str}")

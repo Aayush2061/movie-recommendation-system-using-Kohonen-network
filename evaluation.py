@@ -699,6 +699,192 @@ def plot_silhouette_by_genre(model: dict, top_n: int = 8,
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 12. Grid Size Comparison — accuracy table + best grid recommendation
+# ──────────────────────────────────────────────────────────────────────────────
+
+def evaluate_grid_configurations(
+    model: dict,
+    grid_configs: list[tuple[int, int]] | None = None,
+    iterations: int = 2000,
+    sample_n: int = 300,
+    precision_sample: int = 40,
+) -> tuple[pd.DataFrame, str, Figure]:
+    """
+    Train a fresh mini-SOM for each (grid_x, grid_y) configuration and measure:
+      - Quantisation Error       (lower = better)
+      - Topographic Error        (lower = better)
+      - Node Coverage %          (higher = better; fraction of nodes used)
+      - Mean Precision@10        (higher = better; genre-overlap proxy)
+      - Composite Score          (normalised rank across all 4 metrics)
+
+    Returns
+    -------
+    df        : pd.DataFrame  — full results table, sorted by Composite Score
+    best_grid : str           — human-readable string naming the best config
+    fig       : Figure        — bar chart of composite scores per grid config
+    """
+    from kohonen import KohonenSOM
+    from recommender import recommend
+
+    vectors: np.ndarray = model["vectors"]
+    genres_list: list = model["genres_list"]
+    titles: list = model["titles"]
+    title_year: list = model.get("title_year", titles)
+
+    if grid_configs is None:
+        grid_configs = [
+            (10, 10),
+            (15, 15),
+            (20, 20),
+            (25, 25),
+            (30, 30),
+            (20, 30),
+            (30, 20),
+        ]
+
+    rng = np.random.default_rng(42)
+    sample_idx = rng.choice(len(vectors), size=min(sample_n, len(vectors)), replace=False)
+    sample_vecs = vectors[sample_idx]
+
+    prec_idx = rng.choice(len(vectors), size=min(precision_sample, len(vectors)), replace=False)
+
+    rows = []
+    for gx, gy in grid_configs:
+        label = f"{gx}×{gy}"
+
+        # ── Train a fresh SOM on this grid ────────────────────────────────────
+        som = KohonenSOM(
+            grid_x=gx,
+            grid_y=gy,
+            input_len=vectors.shape[1],
+            random_seed=42,
+        )
+        som.train(vectors, iterations=iterations, verbose=False)
+
+        # ── Build node→indices mapping ────────────────────────────────────────
+        node_to_indices: dict[tuple[int, int], list[int]] = {}
+        for idx, vec in enumerate(vectors):
+            bmu = som.winner(vec)
+            node_to_indices.setdefault(bmu, []).append(idx)
+
+        # ── Quantisation & Topographic Error ──────────────────────────────────
+        qe = som.quantisation_error(sample_vecs)
+        te = som.topographic_error(sample_vecs)
+
+        # ── Node coverage ─────────────────────────────────────────────────────
+        coverage = 100.0 * len(node_to_indices) / (gx * gy)
+
+        # ── Mean Precision@10 (genre-overlap proxy) ───────────────────────────
+        # Build a temporary model dict for the recommend() call
+        tmp_model = {
+            **model,
+            "som": som,
+            "node_to_indices": node_to_indices,
+            "params": {**model["params"], "grid_x": gx, "grid_y": gy},
+        }
+
+        precisions = []
+        for qidx in prec_idx:
+            q_genres = set(genres_list[qidx])
+            if not q_genres:
+                continue
+            try:
+                recs = recommend(
+                    tmp_model, title_year[qidx],
+                    top_k=10, radius=2, min_votes=0, min_rating=0.0,
+                )
+            except Exception:
+                continue
+            hits = 0
+            for r in recs:
+                try:
+                    ridx = titles.index(r["title"])
+                    if set(genres_list[ridx]) & q_genres:
+                        hits += 1
+                except ValueError:
+                    pass
+            precisions.append(hits / 10.0)
+
+        mean_prec = float(np.mean(precisions)) if precisions else 0.0
+
+        rows.append({
+            "Grid": label,
+            "grid_x": gx,
+            "grid_y": gy,
+            "Quantisation Error ↓": round(qe, 4),
+            "Topographic Error ↓": round(te, 4),
+            "Node Coverage % ↑": round(coverage, 1),
+            "Precision@10 ↑": round(mean_prec, 4),
+        })
+
+    df = pd.DataFrame(rows)
+
+    # ── Composite score: normalise each metric, flip direction where needed ───
+    # Lower QE/TE is better → invert; higher Coverage/Precision is better → keep
+    def _norm(series: pd.Series, invert: bool = False) -> pd.Series:
+        mn, mx = series.min(), series.max()
+        if mx == mn:
+            return pd.Series([0.5] * len(series), index=series.index)
+        normed = (series - mn) / (mx - mn)
+        return (1 - normed) if invert else normed
+
+    df["_qe_n"]   = _norm(df["Quantisation Error ↓"], invert=True)
+    df["_te_n"]   = _norm(df["Topographic Error ↓"],  invert=True)
+    df["_cov_n"]  = _norm(df["Node Coverage % ↑"],    invert=False)
+    df["_prec_n"] = _norm(df["Precision@10 ↑"],       invert=False)
+
+    df["Composite Score ↑"] = (
+        0.30 * df["_qe_n"] +
+        0.20 * df["_te_n"] +
+        0.20 * df["_cov_n"] +
+        0.30 * df["_prec_n"]
+    ).round(4)
+
+    df = df.drop(columns=["_qe_n", "_te_n", "_cov_n", "_prec_n", "grid_x", "grid_y"])
+    df = df.sort_values("Composite Score ↑", ascending=False).reset_index(drop=True)
+    df.index += 1  # rank starts at 1
+
+    best_row = df.iloc[0]
+    best_grid = (
+        f"**{best_row['Grid']}** grid — "
+        f"Composite Score: {best_row['Composite Score ↑']:.4f} | "
+        f"Quantisation Error: {best_row['Quantisation Error ↓']} | "
+        f"Topographic Error: {best_row['Topographic Error ↓']} | "
+        f"Coverage: {best_row['Node Coverage % ↑']}% | "
+        f"Precision@10: {best_row['Precision@10 ↑']}"
+    )
+
+    # ── Bar chart of composite scores ─────────────────────────────────────────
+    fig, ax = plt.subplots(figsize=(10, 5))
+    grids = df["Grid"].tolist()
+    scores = df["Composite Score ↑"].tolist()
+    colors = ["#ffd700" if i == 0 else "#42a5f5" for i in range(len(grids))]
+    bars = ax.bar(grids, scores, color=colors, edgecolor="white", width=0.55)
+    for bar, val in zip(bars, scores):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + 0.005,
+            f"{val:.4f}",
+            ha="center", va="bottom", fontsize=9, fontweight="bold",
+        )
+    ax.set_xlabel("Grid Configuration (grid_x × grid_y)", fontsize=11)
+    ax.set_ylabel("Composite Score (higher = better)", fontsize=11)
+    ax.set_title(
+        "SOM Grid Size Comparison — Composite Score\n"
+        "(30% QE + 20% TE + 20% Coverage + 30% Precision@10)",
+        fontsize=12, fontweight="bold",
+    )
+    ax.set_ylim(0, 1.15)
+    ax.grid(True, axis="y", alpha=0.3)
+    # Highlight best
+    ax.get_xticklabels()[0].set_color("#ffd700")
+    ax.get_xticklabels()[0].set_fontweight("bold")
+    fig.tight_layout()
+
+    return df, best_grid, fig
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Public convenience: generate all static charts and return as dict
 # ──────────────────────────────────────────────────────────────────────────────
 
